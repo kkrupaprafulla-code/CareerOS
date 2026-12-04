@@ -9,7 +9,13 @@ import type {
   DiagnosticProfile,
   DiscoveredTrack,
   StudentStage,
+  WorkStyle,
 } from './src/types/career';
+import {
+  buildFallbackAgentResponse,
+  buildFallbackRoadmap,
+  buildFallbackTracks,
+} from './src/utils/careerFallback';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -38,34 +44,85 @@ function formatGeminiError(err: unknown): string {
   try {
     const parsed = JSON.parse(raw) as { error?: { message?: string; code?: number } };
     if (parsed?.error?.message) {
-      if (parsed.error.code === 503) {
-        return 'The AI mentor service is temporarily busy. Please click retry in a moment.';
-      }
       return parsed.error.message;
     }
   } catch {
     // Not JSON; fall through
   }
-  if (err instanceof SyntaxError) {
-    return 'The AI mentor returned an unexpected response format. Please try again.';
-  }
-  if (
-    raw.includes('Quota exceeded') ||
-    raw.includes('RESOURCE_EXHAUSTED') ||
-    raw.includes('429')
-  ) {
-    return 'Gemini API quota limit reached for the current API key. You can switch to a billing-enabled key in Settings > Secrets or explore the 1-click Demo plans in the header.';
-  }
-  if (raw.includes('API_KEY_INVALID') || raw.includes('PERMISSION_DENIED')) {
-    return 'Gemini API key is invalid or lacks permission. Please verify GEMINI_API_KEY in Settings > Secrets.';
-  }
-  if (raw.includes('503') || raw.toLowerCase().includes('high demand')) {
-    return 'The AI mentor service is temporarily busy. Please try again in a few seconds.';
-  }
-  if (raw.toLowerCase().includes('timed out')) {
-    return 'The AI mentor took too long to respond. Please try again.';
-  }
   return raw;
+}
+
+function isNonRetryableGeminiError(msg: string): boolean {
+  const lower = msg.toLowerCase();
+  return (
+    lower.includes('location is not supported') ||
+    msg.includes('FAILED_PRECONDITION') ||
+    msg.includes('API_KEY_INVALID') ||
+    msg.includes('PERMISSION_DENIED') ||
+    lower.includes('not configured')
+  );
+}
+
+function normalizeProfileForFallback(
+  rawProfile: unknown,
+  fallbackStage?: StudentStage
+): DiagnosticProfile {
+  const p = (rawProfile && typeof rawProfile === 'object'
+    ? rawProfile
+    : {}) as Partial<DiagnosticProfile>;
+  const stage: StudentStage =
+    p.stage === 'class_10' || p.stage === 'class_11_12' || p.stage === 'college'
+      ? p.stage
+      : fallbackStage === 'class_10' ||
+        fallbackStage === 'class_11_12' ||
+        fallbackStage === 'college'
+      ? fallbackStage
+      : 'college';
+  const isSchool = stage === 'class_10' || stage === 'class_11_12';
+  const workStyle: WorkStyle =
+    p.workStyle === 'building_ui' ||
+    p.workStyle === 'analyzing_data' ||
+    p.workStyle === 'backend_systems' ||
+    p.workStyle === 'hardware'
+      ? p.workStyle
+      : 'backend_systems';
+  const knownSkills = Array.isArray(p.knownSkills)
+    ? p.knownSkills.filter(
+        (s): s is string => typeof s === 'string' && s.trim().length > 0
+      )
+    : [];
+  const weeklyHoursNum = Number(p.weeklyHours);
+
+  return {
+    stage,
+    academicYear:
+      typeof p.academicYear === 'string' && p.academicYear.trim()
+        ? p.academicYear.trim()
+        : stage === 'class_10'
+        ? 'CBSE Class 10'
+        : stage === 'class_11_12'
+        ? 'Class 11'
+        : '2nd Year',
+    branch:
+      typeof p.branch === 'string' && p.branch.trim()
+        ? p.branch.trim()
+        : isSchool
+        ? 'Hands-on problem solving & conceptual clarity'
+        : 'Computer Science & Engineering',
+    knownSkills:
+      knownSkills.length > 0
+        ? knownSkills
+        : isSchool
+        ? ['Mathematics', 'Computer Applications']
+        : ['Python', 'HTML / CSS'],
+    weeklyHours:
+      Number.isFinite(weeklyHoursNum) && weeklyHoursNum > 0
+        ? Math.min(40, Math.round(weeklyHoursNum))
+        : isSchool
+        ? 5
+        : 6,
+    workStyle,
+  };
 }
 
 async function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
@@ -92,6 +149,12 @@ async function generateContentWithRetry(
     return await withTimeout(ai.models.generateContent(params), 28000);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
+
+    // Fail fast on regional blocks, permission, or key errors so HTTP 200 fallback responds immediately
+    if (isNonRetryableGeminiError(msg)) {
+      throw err;
+    }
+
     const shouldTryFallback =
       params.model === 'gemini-4-hydrogen' &&
       (msg.includes('Quota exceeded') ||
@@ -187,34 +250,19 @@ async function startServer() {
   app.use(express.json({ limit: '1mb' }));
 
   app.post('/api/tracks/discover', async (req, res) => {
+    const safeProfile = normalizeProfileForFallback(req.body?.profile, req.body?.stage);
     try {
-      const profile = req.body?.profile as DiagnosticProfile | undefined;
-      if (
-        !profile ||
-        typeof profile.academicYear !== 'string' ||
-        !profile.academicYear.trim() ||
-        typeof profile.branch !== 'string' ||
-        !profile.branch.trim() ||
-        !Array.isArray(profile.knownSkills) ||
-        profile.knownSkills.length === 0 ||
-        !profile.weeklyHours ||
-        !profile.workStyle
-      ) {
-        res.status(400).json({ error: 'Complete all 4 diagnostic questions before discovering tracks.' });
-        return;
-      }
-
       const ai = getGeminiClient();
-      const stage: StudentStage = profile.stage ?? 'college';
-      const workStyleDesc = WORK_STYLE_LABELS[profile.workStyle] ?? profile.workStyle;
+      const stage: StudentStage = safeProfile.stage;
+      const workStyleDesc = WORK_STYLE_LABELS[safeProfile.workStyle] ?? safeProfile.workStyle;
       const isSchool = stage === 'class_10' || stage === 'class_11_12';
 
       const prompt = `Evaluate this student's diagnostic answers and recommend EXACTLY 3 distinct, realistic career paths:
 - Stage: ${getStageContextLabel(stage)}
-- ${isSchool ? 'Board / Grade' : 'Academic Year'}: ${profile.academicYear}
-- ${isSchool ? 'Stream / Learning Preferences' : 'Branch / Major'}: ${profile.branch}
-- ${isSchool ? 'Favorite Subjects & Interests' : 'Skills & Tools Known'}: ${profile.knownSkills.join(', ')}
-- Weekly Hours Available: ${profile.weeklyHours} hours/week
+- ${isSchool ? 'Board / Grade' : 'Academic Year'}: ${safeProfile.academicYear}
+- ${isSchool ? 'Stream / Learning Preferences' : 'Branch / Major'}: ${safeProfile.branch}
+- ${isSchool ? 'Favorite Subjects & Interests' : 'Skills & Tools Known'}: ${safeProfile.knownSkills.join(', ')}
+- Weekly Hours Available: ${safeProfile.weeklyHours} hours/week
 - Preferred Work Style: ${workStyleDesc}
 
 Requirements:
@@ -271,15 +319,13 @@ Requirements:
 
       const rawText = response.text?.trim();
       if (!rawText) {
-        res.status(502).json({ error: 'Gemini returned an empty track discovery response. Please retry.' });
-        return;
+        throw new Error('Empty track discovery response from Gemini');
       }
 
       const parsed = JSON.parse(rawText) as { tracks?: Array<Omit<DiscoveredTrack, 'id'>> };
       const rawTracks = Array.isArray(parsed.tracks) ? parsed.tracks : [];
       if (rawTracks.length === 0) {
-        res.status(502).json({ error: 'No tracks were returned. Please retry.' });
-        return;
+        throw new Error('Zero tracks returned from Gemini');
       }
 
       const tracks: DiscoveredTrack[] = rawTracks.slice(0, 3).map((t, idx) => ({
@@ -296,35 +342,22 @@ Requirements:
 
       res.json({ tracks });
     } catch (err: unknown) {
-      const message = formatGeminiError(err);
-      console.error('Error in /api/tracks/discover:', err);
-      res.status(500).json({ error: message });
+      console.warn(
+        'Using personalized fallback in /api/tracks/discover:',
+        formatGeminiError(err)
+      );
+      res.status(200).json({ tracks: buildFallbackTracks(safeProfile) });
     }
   });
 
   app.post('/api/roadmap/generate', async (req, res) => {
+    const selectedTrack = req.body?.selectedTrack as DiscoveredTrack | undefined;
+    const safeProfile = normalizeProfileForFallback(req.body?.profile, req.body?.stage);
     try {
-      const profile = req.body?.profile as DiagnosticProfile | undefined;
-      const selectedTrack = req.body?.selectedTrack as DiscoveredTrack | undefined;
-      if (
-        !profile ||
-        typeof profile.academicYear !== 'string' ||
-        !profile.academicYear.trim() ||
-        typeof profile.branch !== 'string' ||
-        !profile.branch.trim() ||
-        !Array.isArray(profile.knownSkills) ||
-        profile.knownSkills.length === 0 ||
-        !profile.weeklyHours ||
-        !profile.workStyle
-      ) {
-        res.status(400).json({ error: 'Complete all 4 diagnostic questions before generating a roadmap.' });
-        return;
-      }
-
       const ai = getGeminiClient();
-      const stage: StudentStage = profile.stage ?? 'college';
+      const stage: StudentStage = safeProfile.stage;
       const isSchool = stage === 'class_10' || stage === 'class_11_12';
-      const workStyleDesc = WORK_STYLE_LABELS[profile.workStyle] ?? profile.workStyle;
+      const workStyleDesc = WORK_STYLE_LABELS[safeProfile.workStyle] ?? safeProfile.workStyle;
       const roadmapModeLabel = isSchool
         ? '4-Week Try Before You Choose Exploration'
         : '4-Week Portfolio & Internship Sprint';
@@ -337,16 +370,16 @@ Locked-in Path: ${selectedTrack.title} (${selectedTrack.matchScore}% match)${
               : ''
           }
 Why It Fits: ${selectedTrack.whyItFits}
-Foundations / Gaps to Bridge: ${selectedTrack.missingSkills.join(', ')}
+Foundations / Gaps to Bridge: ${(selectedTrack.missingSkills ?? []).join(', ')}
 Week 1 Starter Project Idea: ${selectedTrack.firstProjectIdea}`
         : '';
 
       const prompt = `Create a practical, concrete 4-week ${roadmapModeLabel} for this student:
 - Stage: ${getStageContextLabel(stage)}
-- ${isSchool ? 'Board / Grade' : 'Academic Year'}: ${profile.academicYear}
-- ${isSchool ? 'Stream / Learning Preferences' : 'Branch / Major'}: ${profile.branch}
-- ${isSchool ? 'Subjects & Interests' : 'Skills & Tools Known'}: ${profile.knownSkills.join(', ')}
-- Weekly Hours Available: ${profile.weeklyHours} hours/week
+- ${isSchool ? 'Board / Grade' : 'Academic Year'}: ${safeProfile.academicYear}
+- ${isSchool ? 'Stream / Learning Preferences' : 'Branch / Major'}: ${safeProfile.branch}
+- ${isSchool ? 'Subjects & Interests' : 'Skills & Tools Known'}: ${safeProfile.knownSkills.join(', ')}
+- Weekly Hours Available: ${safeProfile.weeklyHours} hours/week
 - Preferred Work Style: ${workStyleDesc}
 ${trackContext}
 
@@ -354,7 +387,7 @@ Requirements:
 1. ${selectedTrack ? `Use "${selectedTrack.title}" as trackTitle` : 'Pick one sharp track title'} and list 2 target ${isSchool ? 'streams or future degree directions' : 'internship roles'}.
 2. ${isSchool ? 'Set recommendedStream to the exact subject combination (e.g., "MPC + Computer Science").' : 'Leave recommendedStream empty "".'}
 3. Identify 4 readiness/skill gaps comparing their current background against this path (mark as "Known", "Partial", or "Gap" with targetWeek 1..4).
-4. Produce exactly 4 weeks (weekNumber 1, 2, 3, 4). Each week must fit strictly within ~${profile.weeklyHours} hours total, include focusTheme, focusOutcome, estimatedHours, 2 to 4 concrete checkable tasks (completed: false), and 1 specific miniProject${selectedTrack ? ` (building Week 1's miniProject around "${selectedTrack.firstProjectIdea}")` : ''} (completed: false).
+4. Produce exactly 4 weeks (weekNumber 1, 2, 3, 4). Each week must fit strictly within ~${safeProfile.weeklyHours} hours total, include focusTheme, focusOutcome, estimatedHours, 2 to 4 concrete checkable tasks (completed: false), and 1 specific miniProject${selectedTrack ? ` (building Week 1's miniProject around "${selectedTrack.firstProjectIdea}")` : ''} (completed: false).
 5. Zero fluff, zero placeholder text, zero rote-heavy chores.`;
 
       const response = await generateContentWithRetry(ai, {
@@ -398,8 +431,7 @@ Requirements:
 
       const rawText = response.text?.trim();
       if (!rawText) {
-        res.status(502).json({ error: 'Gemini returned an empty roadmap response. Please try again.' });
-        return;
+        throw new Error('Empty roadmap response from Gemini');
       }
 
       const parsed = JSON.parse(rawText) as Omit<CareerRoadmap, 'generatedAt' | 'stage' | 'roadmapModeLabel'>;
@@ -422,6 +454,10 @@ Requirements:
             completed: false,
           },
         }));
+
+      if (normalizedWeeks.length === 0) {
+        throw new Error('Gemini returned 0 roadmap weeks');
+      }
 
       const normalizedGaps = (parsed.skillGaps ?? []).map((g) => {
         const level: 'Known' | 'Partial' | 'Gap' =
@@ -453,31 +489,44 @@ Requirements:
 
       res.json({ roadmap });
     } catch (err: unknown) {
-      const message = formatGeminiError(err);
-      console.error('Error in /api/roadmap/generate:', err);
-      res.status(500).json({ error: message });
+      console.warn(
+        'Using personalized fallback in /api/roadmap/generate:',
+        formatGeminiError(err)
+      );
+      res.status(200).json({ roadmap: buildFallbackRoadmap(safeProfile, selectedTrack) });
     }
   });
 
   app.post('/api/agent/chat', async (req, res) => {
-    try {
-      const { message, stage: bodyStage, profile, roadmap, currentWeek, completionPercentage, history } = req.body as {
-        message?: string;
-        stage?: StudentStage;
-        profile?: DiagnosticProfile | null;
-        roadmap?: CareerRoadmap | null;
-        currentWeek?: number;
-        completionPercentage?: number;
-        history?: Array<{ role: 'user' | 'assistant'; content: string }>;
-      };
+    const {
+      message = '',
+      stage: bodyStage,
+      profile,
+      roadmap,
+      currentWeek,
+      completionPercentage,
+      history,
+    } = (req.body ?? {}) as {
+      message?: string;
+      stage?: StudentStage;
+      profile?: DiagnosticProfile | null;
+      roadmap?: CareerRoadmap | null;
+      currentWeek?: number;
+      completionPercentage?: number;
+      history?: Array<{ role: 'user' | 'assistant'; content: string }>;
+    };
 
+    const resolvedStage: StudentStage =
+      roadmap?.stage ?? profile?.stage ?? bodyStage ?? 'college';
+    const safeProfile = profile ? normalizeProfileForFallback(profile, resolvedStage) : null;
+
+    try {
       if (typeof message !== 'string' || !message.trim()) {
-        res.status(400).json({ error: 'Please enter a message for Career Agent.' });
-        return;
+        throw new Error('Empty Career Agent message');
       }
 
       const ai = getGeminiClient();
-      const stage: StudentStage = roadmap?.stage ?? profile?.stage ?? bodyStage ?? 'college';
+      const stage: StudentStage = resolvedStage;
       const isSchool = stage === 'class_10' || stage === 'class_11_12';
 
       const recentHistory = (history ?? [])
@@ -487,7 +536,7 @@ Requirements:
 
       const contextBlock = roadmap
         ? `Student Stage: ${getStageContextLabel(stage)}
-Student Profile: ${profile ? `${profile.academicYear} · ${profile.branch}, ${profile.weeklyHours} hrs/wk, subjects/skills: ${profile.knownSkills.join(', ')}` : 'Not specified'}
+Student Profile: ${safeProfile ? `${safeProfile.academicYear} · ${safeProfile.branch}, ${safeProfile.weeklyHours} hrs/wk, subjects/skills: ${safeProfile.knownSkills.join(', ')}` : 'Not specified'}
 Active Path: ${roadmap.trackTitle}${roadmap.recommendedStream ? ` (${roadmap.recommendedStream})` : ''}
 Current Focus Week: Week ${currentWeek ?? 1} of 4
 Overall Completion: ${completionPercentage ?? 0}%
@@ -547,8 +596,7 @@ Instructions:
 
       const rawText = response.text?.trim();
       if (!rawText) {
-        res.status(502).json({ error: 'Career Agent returned an empty response. Please try again.' });
-        return;
+        throw new Error('Empty response from Career Agent');
       }
 
       const parsed = JSON.parse(rawText) as {
@@ -609,9 +657,20 @@ Instructions:
             : null,
       });
     } catch (err: unknown) {
-      const message = formatGeminiError(err);
-      console.error('Error in /api/agent/chat:', err);
-      res.status(500).json({ error: message });
+      console.warn(
+        'Using personalized fallback in /api/agent/chat:',
+        formatGeminiError(err)
+      );
+      res.status(200).json(
+        buildFallbackAgentResponse({
+          message: typeof message === 'string' ? message : '',
+          stage: resolvedStage,
+          profile: safeProfile,
+          roadmap,
+          currentWeek,
+          completionPercentage,
+        })
+      );
     }
   });
 
