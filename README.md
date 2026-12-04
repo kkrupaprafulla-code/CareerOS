@@ -1,5 +1,7 @@
 # CareerOS — From Career Confusion to Career Clarity
 
+**Live Demo:** <https://careeros-8ctd.onrender.com>
+
 An AI-powered career operating system built for the **PromptWars x InTheLoop** challenge using **Google AI Studio** and **Gemini**. CareerOS guides students seamlessly from **Class 10 stream selection** through **Class 11–12 foundations** and **college internship readiness** via an adaptive, stateful AI loop.
 
 ## Core Architecture (Building Blocks)
@@ -10,20 +12,20 @@ An AI-powered career operating system built for the **PromptWars x InTheLoop** c
 ## Key Features
 - **Zero Login Walls:** Works immediately in any incognito browser using local state persistence.
 - **1-Click Judge Demo Presets:** Instant presets for both **Class 10** and **College** student journeys.
-- **Live Agent Rebalancing:** Simulates exam-week workload cuts while preserving completed tasks.
-- **Progress Gamification:** Tracks Clarity XP and unlocks 4 milestone badges (`Direction Found`, `First Step`, `Adaptable`, and `Sprint Finisher`).
-- **Resilient Server-Side Gemini Pipeline:** Keeps `GEMINI_API_KEY` strictly server-side with timeout protection and automatic model fallback handling.
+- **Live Exam Rebalancing:** Cuts pending tasks in Weeks 2–4 by 50% while preserving completed tasks, displaying a **"Rebalanced for Exams"** status banner on the active roadmap.
+- **Progress Gamification:** Tracks a live **Clarity Score (0–100 XP)** and unlocks 4 persistent milestone badges (`Direction Found`, `First Step`, `Adaptable`, and `Sprint Finisher`).
+- **Fail-Safe Server & Fallback Pipeline:** Keeps `GEMINI_API_KEY` strictly server-side with timeout protection and multi-tier fallback handling (live Gemini -> model fallback -> stage-aware local/server synthesis) so the app never stalls on network, quota, or regional API limits.
 
 ## Tech Stack
 - **Frontend:** React, TypeScript, Tailwind CSS
 - **Backend & AI:** Node.js / Express, Google Gemini API
-- **Prototyping:** Google AI Studio
+- **Prototyping & Hosting:** Google AI Studio, Render
 
 ## Local Setup
 1. Clone this repository and enter the project folder.
 2. Install dependencies:
    ```bash
-   npm install
+   npm install --legacy-peer-deps
    ```
 3. Create a `.env` file in the root directory and add your Gemini API key:
    ```env
@@ -33,5 +35,6 @@ An AI-powered career operating system built for the **PromptWars x InTheLoop** c
    ```bash
    npm run dev
    ```
+
 ## Impact & Vision
 Career confusion rarely comes from a lack of information—it comes from too many unguided choices and static advice that breaks the moment real life intervenes. By pairing explainable discovery with a stateful Career Agent that adapts week by week, CareerOS turns high-stress academic crossroads into small, confidence-building wins from Class 10 through college.
