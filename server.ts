@@ -1,0 +1,637 @@
+import 'dotenv/config';
+import express from 'express';
+import path from 'path';
+import { fileURLToPath } from 'url';
+import { createServer as createViteServer } from 'vite';
+import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import type {
+  CareerRoadmap,
+  DiagnosticProfile,
+  DiscoveredTrack,
+  StudentStage,
+} from './src/types/career';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const PORT = Number(process.env.PORT) || 3000;
+
+function getGeminiClient(): GoogleGenAI {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey) {
+    throw new Error(
+      'GEMINI_API_KEY is not configured on the server. Add it in Settings > Secrets.'
+    );
+  }
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+    },
+  });
+}
+
+function formatGeminiError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  try {
+    const parsed = JSON.parse(raw) as { error?: { message?: string; code?: number } };
+    if (parsed?.error?.message) {
+      if (parsed.error.code === 503) {
+        return 'The AI mentor service is temporarily busy. Please click retry in a moment.';
+      }
+      return parsed.error.message;
+    }
+  } catch {
+    // Not JSON; fall through
+  }
+  if (err instanceof SyntaxError) {
+    return 'The AI mentor returned an unexpected response format. Please try again.';
+  }
+  if (
+    raw.includes('Quota exceeded') ||
+    raw.includes('RESOURCE_EXHAUSTED') ||
+    raw.includes('429')
+  ) {
+    return 'Gemini API quota limit reached for the current API key. You can switch to a billing-enabled key in Settings > Secrets or explore the 1-click Demo plans in the header.';
+  }
+  if (raw.includes('API_KEY_INVALID') || raw.includes('PERMISSION_DENIED')) {
+    return 'Gemini API key is invalid or lacks permission. Please verify GEMINI_API_KEY in Settings > Secrets.';
+  }
+  if (raw.includes('503') || raw.toLowerCase().includes('high demand')) {
+    return 'The AI mentor service is temporarily busy. Please try again in a few seconds.';
+  }
+  if (raw.toLowerCase().includes('timed out')) {
+    return 'The AI mentor took too long to respond. Please try again.';
+  }
+  return raw;
+}
+
+async function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          reject(new Error(`Gemini request timed out after ${Math.round(timeoutMs / 1000)}s`));
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function generateContentWithRetry(
+  ai: GoogleGenAI,
+  params: Parameters<GoogleGenAI['models']['generateContent']>[0]
+) {
+  try {
+    return await withTimeout(ai.models.generateContent(params), 28000);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    const shouldTryFallback =
+      params.model === 'gemini-4-hydrogen' &&
+      (msg.includes('Quota exceeded') ||
+        msg.includes('per day') ||
+        msg.includes('429') ||
+        msg.includes('503') ||
+        msg.toLowerCase().includes('timed out') ||
+        msg.toLowerCase().includes('unavailable') ||
+        msg.toLowerCase().includes('high demand'));
+
+    if (shouldTryFallback) {
+      const fallbackConfig = params.config ? { ...params.config } : undefined;
+      if (fallbackConfig && 'thinkingConfig' in fallbackConfig) {
+        delete fallbackConfig.thinkingConfig;
+      }
+      return await withTimeout(
+        ai.models.generateContent({
+          ...params,
+          model: 'gemini-3.1-flash-lite',
+          config: fallbackConfig,
+        }),
+        30000
+      );
+    }
+
+    const isTransient =
+      msg.includes('503') ||
+      msg.toLowerCase().includes('unavailable') ||
+      msg.toLowerCase().includes('high demand');
+    if (isTransient) {
+      await new Promise((r) => setTimeout(r, 800));
+      return await withTimeout(ai.models.generateContent(params), 28000);
+    }
+    throw err;
+  }
+}
+
+const WORK_STYLE_LABELS: Record<DiagnosticProfile['workStyle'], string> = {
+  building_ui: 'Building UI / Interactive Apps',
+  analyzing_data: 'Analyzing Data / Quantitative Exploration',
+  backend_systems: 'Backend & AI Systems / Logic & Engineering',
+  hardware: 'Hardware / Robotics & Circuits',
+};
+
+function getStageContextLabel(stage: StudentStage | undefined): string {
+  if (stage === 'class_10') return 'Class 10 Student (Stream & Career Discovery)';
+  if (stage === 'class_11_12') return 'Class 11–12 Student (Entrance & Skill Foundations)';
+  return 'College Student (Projects & Internship Readiness)';
+}
+
+const weekSchema = {
+  type: Type.OBJECT,
+  properties: {
+    weekNumber: { type: Type.INTEGER, description: 'Week number 1, 2, 3, or 4.' },
+    focusTheme: { type: Type.STRING, description: 'Short descriptive focus theme for the week.' },
+    focusOutcome: { type: Type.STRING, description: 'One concrete sentence describing what the student achieves this week.' },
+    estimatedHours: { type: Type.INTEGER, description: 'Estimated total hours for this week matching student availability.' },
+    tasks: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          id: { type: Type.STRING, description: 'Unique short id like w1-t1.' },
+          title: { type: Type.STRING, description: 'Actionable task title (max 10 words).' },
+          description: { type: Type.STRING, description: 'Practical 1-sentence implementation guide.' },
+          estimatedHours: { type: Type.INTEGER, description: 'Hours needed for this task.' },
+          completed: { type: Type.BOOLEAN, description: 'Default false unless preserved.' },
+        },
+        required: ['id', 'title', 'description', 'estimatedHours', 'completed'],
+      },
+    },
+    miniProject: {
+      type: Type.OBJECT,
+      properties: {
+        title: { type: Type.STRING, description: 'Concrete portfolio mini-project title.' },
+        summary: { type: Type.STRING, description: 'What the student builds in 1-2 sentences.' },
+        deliverable: { type: Type.STRING, description: 'Exact tangible artifact to ship (e.g., GitHub repo + live URL).' },
+        tools: {
+          type: Type.ARRAY,
+          items: { type: Type.STRING },
+          description: '2 to 4 tools or frameworks used.',
+        },
+        completed: { type: Type.BOOLEAN, description: 'Default false.' },
+      },
+      required: ['title', 'summary', 'deliverable', 'tools', 'completed'],
+    },
+  },
+  required: ['weekNumber', 'focusTheme', 'focusOutcome', 'estimatedHours', 'tasks', 'miniProject'],
+};
+
+async function startServer() {
+  const app = express();
+  app.use(express.json({ limit: '1mb' }));
+
+  app.post('/api/tracks/discover', async (req, res) => {
+    try {
+      const profile = req.body?.profile as DiagnosticProfile | undefined;
+      if (
+        !profile ||
+        typeof profile.academicYear !== 'string' ||
+        !profile.academicYear.trim() ||
+        typeof profile.branch !== 'string' ||
+        !profile.branch.trim() ||
+        !Array.isArray(profile.knownSkills) ||
+        profile.knownSkills.length === 0 ||
+        !profile.weeklyHours ||
+        !profile.workStyle
+      ) {
+        res.status(400).json({ error: 'Complete all 4 diagnostic questions before discovering tracks.' });
+        return;
+      }
+
+      const ai = getGeminiClient();
+      const stage: StudentStage = profile.stage ?? 'college';
+      const workStyleDesc = WORK_STYLE_LABELS[profile.workStyle] ?? profile.workStyle;
+      const isSchool = stage === 'class_10' || stage === 'class_11_12';
+
+      const prompt = `Evaluate this student's diagnostic answers and recommend EXACTLY 3 distinct, realistic career paths:
+- Stage: ${getStageContextLabel(stage)}
+- ${isSchool ? 'Board / Grade' : 'Academic Year'}: ${profile.academicYear}
+- ${isSchool ? 'Stream / Learning Preferences' : 'Branch / Major'}: ${profile.branch}
+- ${isSchool ? 'Favorite Subjects & Interests' : 'Skills & Tools Known'}: ${profile.knownSkills.join(', ')}
+- Weekly Hours Available: ${profile.weeklyHours} hours/week
+- Preferred Work Style: ${workStyleDesc}
+
+Requirements:
+1. Return exactly 3 distinct paths ordered from highest matchScore to lowest (between 65 and 98).
+2. For each path provide:
+   - title: ${isSchool ? 'Clear long-term career direction (e.g., Software & AI Engineering, Quantitative Economics).' : 'Clear target internship role/track name.'}
+   - recommendedStream: ${isSchool ? 'REQUIRED specific Class 11–12 subject combination (e.g., "MPC + Computer Science" or "Commerce + Applied Math").' : 'Empty string "".'}
+   - matchScore: Integer percentage 1..100 reflecting realistic fit.
+   - whyItFits: 1-2 crisp sentences explaining why this fits their answers and weekly hours.
+   - missingSkills: 3 to 4 concrete skills/foundations to explore over the next 4 weeks.
+   - firstProjectIdea: One concrete Week 1 mini-project tailored to their stage (${isSchool ? 'accessible weekend build for a school student' : 'portfolio-grade project for a college intern candidate'}).`;
+
+      const response = await generateContentWithRetry(ai, {
+        model: 'gemini-4-hydrogen',
+        contents: prompt,
+        config: {
+          systemInstruction:
+            'You are an experienced academic & career mentor serving Class 10, Class 11–12, and College students. Always return exactly 3 realistic, well-differentiated paths.',
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              tracks: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    title: { type: Type.STRING },
+                    recommendedStream: { type: Type.STRING },
+                    matchScore: { type: Type.INTEGER },
+                    whyItFits: { type: Type.STRING },
+                    missingSkills: {
+                      type: Type.ARRAY,
+                      items: { type: Type.STRING },
+                    },
+                    firstProjectIdea: { type: Type.STRING },
+                  },
+                  required: [
+                    'title',
+                    'recommendedStream',
+                    'matchScore',
+                    'whyItFits',
+                    'missingSkills',
+                    'firstProjectIdea',
+                  ],
+                },
+              },
+            },
+            required: ['tracks'],
+          },
+        },
+      });
+
+      const rawText = response.text?.trim();
+      if (!rawText) {
+        res.status(502).json({ error: 'Gemini returned an empty track discovery response. Please retry.' });
+        return;
+      }
+
+      const parsed = JSON.parse(rawText) as { tracks?: Array<Omit<DiscoveredTrack, 'id'>> };
+      const rawTracks = Array.isArray(parsed.tracks) ? parsed.tracks : [];
+      if (rawTracks.length === 0) {
+        res.status(502).json({ error: 'No tracks were returned. Please retry.' });
+        return;
+      }
+
+      const tracks: DiscoveredTrack[] = rawTracks.slice(0, 3).map((t, idx) => ({
+        id: `track-${idx + 1}`,
+        title: t.title,
+        recommendedStream: isSchool
+          ? t.recommendedStream || 'MPC + Computer Science'
+          : undefined,
+        matchScore: Math.min(100, Math.max(1, Math.round(Number(t.matchScore) || 85 - idx * 5))),
+        whyItFits: t.whyItFits,
+        missingSkills: Array.isArray(t.missingSkills) ? t.missingSkills.slice(0, 5) : [],
+        firstProjectIdea: t.firstProjectIdea,
+      }));
+
+      res.json({ tracks });
+    } catch (err: unknown) {
+      const message = formatGeminiError(err);
+      console.error('Error in /api/tracks/discover:', err);
+      res.status(500).json({ error: message });
+    }
+  });
+
+  app.post('/api/roadmap/generate', async (req, res) => {
+    try {
+      const profile = req.body?.profile as DiagnosticProfile | undefined;
+      const selectedTrack = req.body?.selectedTrack as DiscoveredTrack | undefined;
+      if (
+        !profile ||
+        typeof profile.academicYear !== 'string' ||
+        !profile.academicYear.trim() ||
+        typeof profile.branch !== 'string' ||
+        !profile.branch.trim() ||
+        !Array.isArray(profile.knownSkills) ||
+        profile.knownSkills.length === 0 ||
+        !profile.weeklyHours ||
+        !profile.workStyle
+      ) {
+        res.status(400).json({ error: 'Complete all 4 diagnostic questions before generating a roadmap.' });
+        return;
+      }
+
+      const ai = getGeminiClient();
+      const stage: StudentStage = profile.stage ?? 'college';
+      const isSchool = stage === 'class_10' || stage === 'class_11_12';
+      const workStyleDesc = WORK_STYLE_LABELS[profile.workStyle] ?? profile.workStyle;
+      const roadmapModeLabel = isSchool
+        ? '4-Week Try Before You Choose Exploration'
+        : '4-Week Portfolio & Internship Sprint';
+
+      const trackContext = selectedTrack
+        ? `
+Locked-in Path: ${selectedTrack.title} (${selectedTrack.matchScore}% match)${
+            selectedTrack.recommendedStream
+              ? `\nRecommended Stream / Subject Combination: ${selectedTrack.recommendedStream}`
+              : ''
+          }
+Why It Fits: ${selectedTrack.whyItFits}
+Foundations / Gaps to Bridge: ${selectedTrack.missingSkills.join(', ')}
+Week 1 Starter Project Idea: ${selectedTrack.firstProjectIdea}`
+        : '';
+
+      const prompt = `Create a practical, concrete 4-week ${roadmapModeLabel} for this student:
+- Stage: ${getStageContextLabel(stage)}
+- ${isSchool ? 'Board / Grade' : 'Academic Year'}: ${profile.academicYear}
+- ${isSchool ? 'Stream / Learning Preferences' : 'Branch / Major'}: ${profile.branch}
+- ${isSchool ? 'Subjects & Interests' : 'Skills & Tools Known'}: ${profile.knownSkills.join(', ')}
+- Weekly Hours Available: ${profile.weeklyHours} hours/week
+- Preferred Work Style: ${workStyleDesc}
+${trackContext}
+
+Requirements:
+1. ${selectedTrack ? `Use "${selectedTrack.title}" as trackTitle` : 'Pick one sharp track title'} and list 2 target ${isSchool ? 'streams or future degree directions' : 'internship roles'}.
+2. ${isSchool ? 'Set recommendedStream to the exact subject combination (e.g., "MPC + Computer Science").' : 'Leave recommendedStream empty "".'}
+3. Identify 4 readiness/skill gaps comparing their current background against this path (mark as "Known", "Partial", or "Gap" with targetWeek 1..4).
+4. Produce exactly 4 weeks (weekNumber 1, 2, 3, 4). Each week must fit strictly within ~${profile.weeklyHours} hours total, include focusTheme, focusOutcome, estimatedHours, 2 to 4 concrete checkable tasks (completed: false), and 1 specific miniProject${selectedTrack ? ` (building Week 1's miniProject around "${selectedTrack.firstProjectIdea}")` : ''} (completed: false).
+5. Zero fluff, zero placeholder text, zero rote-heavy chores.`;
+
+      const response = await generateContentWithRetry(ai, {
+        model: 'gemini-4-hydrogen',
+        contents: prompt,
+        config: {
+          systemInstruction: isSchool
+            ? 'You are a supportive school career & stream exploration mentor. Design low-stress, hands-on "Try Before You Choose" mini-projects calibrated to school hours.'
+            : 'You are an experienced engineering internship mentor. Produce crisp, realistic, actionable 4-week portfolio & internship sprints calibrated strictly to the student’s locked-in track and weekly hours.',
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              trackTitle: { type: Type.STRING },
+              recommendedStream: { type: Type.STRING },
+              targetRoles: { type: Type.ARRAY, items: { type: Type.STRING } },
+              summary: { type: Type.STRING },
+              skillGaps: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    skill: { type: Type.STRING },
+                    currentLevel: { type: Type.STRING, description: 'One of Known, Partial, or Gap.' },
+                    targetWeek: { type: Type.INTEGER, description: '1, 2, 3, or 4.' },
+                    rationale: { type: Type.STRING },
+                  },
+                  required: ['skill', 'currentLevel', 'targetWeek', 'rationale'],
+                },
+              },
+              weeks: {
+                type: Type.ARRAY,
+                items: weekSchema,
+              },
+            },
+            required: ['trackTitle', 'recommendedStream', 'targetRoles', 'summary', 'skillGaps', 'weeks'],
+          },
+        },
+      });
+
+      const rawText = response.text?.trim();
+      if (!rawText) {
+        res.status(502).json({ error: 'Gemini returned an empty roadmap response. Please try again.' });
+        return;
+      }
+
+      const parsed = JSON.parse(rawText) as Omit<CareerRoadmap, 'generatedAt' | 'stage' | 'roadmapModeLabel'>;
+      const normalizedWeeks = (parsed.weeks ?? [])
+        .slice(0, 4)
+        .map((w, idx) => ({
+          ...w,
+          weekNumber: ((idx + 1) as 1 | 2 | 3 | 4),
+          focusTheme: w.focusTheme || `Week ${idx + 1} Focus`,
+          tasks: (Array.isArray(w.tasks) ? w.tasks : []).map((t, tIdx) => ({
+            ...t,
+            id: t.id || `w${idx + 1}-t${tIdx + 1}`,
+            completed: false,
+          })),
+          miniProject: {
+            title: w.miniProject?.title || `Week ${idx + 1} Mini-Project`,
+            summary: w.miniProject?.summary || 'Build a scoped hands-on deliverable for this week.',
+            deliverable: w.miniProject?.deliverable || 'Working demo and brief reflection notes.',
+            tools: Array.isArray(w.miniProject?.tools) ? w.miniProject.tools : [],
+            completed: false,
+          },
+        }));
+
+      const normalizedGaps = (parsed.skillGaps ?? []).map((g) => {
+        const level: 'Known' | 'Partial' | 'Gap' =
+          g.currentLevel === 'Known'
+            ? 'Known'
+            : g.currentLevel === 'Partial'
+            ? 'Partial'
+            : 'Gap';
+        return {
+          ...g,
+          currentLevel: level,
+          targetWeek: Math.min(4, Math.max(1, Number(g.targetWeek) || 1)),
+        };
+      });
+
+      const roadmap: CareerRoadmap = {
+        stage,
+        trackTitle: selectedTrack?.title || parsed.trackTitle,
+        recommendedStream: isSchool
+          ? selectedTrack?.recommendedStream || parsed.recommendedStream || 'MPC + Computer Science'
+          : undefined,
+        roadmapModeLabel,
+        targetRoles: parsed.targetRoles?.slice(0, 3) ?? [],
+        summary: parsed.summary,
+        skillGaps: normalizedGaps,
+        weeks: normalizedWeeks,
+        generatedAt: new Date().toISOString(),
+      };
+
+      res.json({ roadmap });
+    } catch (err: unknown) {
+      const message = formatGeminiError(err);
+      console.error('Error in /api/roadmap/generate:', err);
+      res.status(500).json({ error: message });
+    }
+  });
+
+  app.post('/api/agent/chat', async (req, res) => {
+    try {
+      const { message, stage: bodyStage, profile, roadmap, currentWeek, completionPercentage, history } = req.body as {
+        message?: string;
+        stage?: StudentStage;
+        profile?: DiagnosticProfile | null;
+        roadmap?: CareerRoadmap | null;
+        currentWeek?: number;
+        completionPercentage?: number;
+        history?: Array<{ role: 'user' | 'assistant'; content: string }>;
+      };
+
+      if (typeof message !== 'string' || !message.trim()) {
+        res.status(400).json({ error: 'Please enter a message for Career Agent.' });
+        return;
+      }
+
+      const ai = getGeminiClient();
+      const stage: StudentStage = roadmap?.stage ?? profile?.stage ?? bodyStage ?? 'college';
+      const isSchool = stage === 'class_10' || stage === 'class_11_12';
+
+      const recentHistory = (history ?? [])
+        .slice(-6)
+        .map((m) => `${m.role === 'user' ? 'Student' : 'Mentor'}: ${m.content}`)
+        .join('\n');
+
+      const contextBlock = roadmap
+        ? `Student Stage: ${getStageContextLabel(stage)}
+Student Profile: ${profile ? `${profile.academicYear} · ${profile.branch}, ${profile.weeklyHours} hrs/wk, subjects/skills: ${profile.knownSkills.join(', ')}` : 'Not specified'}
+Active Path: ${roadmap.trackTitle}${roadmap.recommendedStream ? ` (${roadmap.recommendedStream})` : ''}
+Current Focus Week: Week ${currentWeek ?? 1} of 4
+Overall Completion: ${completionPercentage ?? 0}%
+Current 4-Week Plan JSON:
+${JSON.stringify(roadmap.weeks)}`
+        : `Student Stage: ${getStageContextLabel(stage)}. Student has not locked in a 4-week roadmap yet (still in Discover onboarding).`;
+
+      const prompt = `${contextBlock}
+
+Recent Conversation:
+${recentHistory || 'None'}
+
+Student Request:
+${message.trim()}
+
+Instructions:
+- Respond as a direct, practical ${isSchool ? 'academic & stream exploration mentor' : 'college internship mentor'} in 2 to 4 concise paragraphs or bullet points (plain clear prose, no hype).
+- When the student mentions exams, falling behind, cutting tasks by 50%, completing a milestone early, asks to rebalance their plan, OR asks for a new/updated mini-project for a specific week:
+  1. Set "hasPatch" to true.
+  2. In "updatedWeeks", return the updated week objects (weekNumber, focusTheme, focusOutcome, estimatedHours, tasks[], miniProject).
+  3. CRITICAL: Preserve all already-completed tasks (keep their exact id, title, and completed: true) and completed mini-projects, while adapting upcoming uncompleted tasks and estimatedHours to match their real pace.
+- If the student asks to summarize the path for parents or turn weeks into resume bullets, keep "hasPatch" false and deliver a crisp, ready-to-use summary/bullet list in "reply".`;
+
+      const response = await generateContentWithRetry(ai, {
+        model: 'gemini-4-hydrogen',
+        contents: prompt,
+        config: {
+          systemInstruction:
+            'You are CareerOS Mentor, an actionable career & academic coach for Class 10, Class 11–12, and College students. Give concrete, time-realistic advice grounded in the student’s exact stage, active track, current week, and completion percentage.',
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              reply: {
+                type: Type.STRING,
+                description: 'Concise, actionable mentor response tailored to the student’s current roadmap.',
+              },
+              hasPatch: {
+                type: Type.BOOLEAN,
+                description: 'True when proposing concrete edits to one or more roadmap weeks (rebalance, milestone adaptation, or new mini-project).',
+              },
+              patchSummary: {
+                type: Type.STRING,
+                description: 'Short 1-line label describing what the update changed (e.g., "Rebalanced Weeks 2–4 while preserving completed tasks").',
+              },
+              updatedWeeks: {
+                type: Type.ARRAY,
+                items: weekSchema,
+                description: 'Only the modified weeks when hasPatch is true; empty array otherwise.',
+              },
+            },
+            required: ['reply', 'hasPatch', 'patchSummary', 'updatedWeeks'],
+          },
+        },
+      });
+
+      const rawText = response.text?.trim();
+      if (!rawText) {
+        res.status(502).json({ error: 'Career Agent returned an empty response. Please try again.' });
+        return;
+      }
+
+      const parsed = JSON.parse(rawText) as {
+        reply: string;
+        hasPatch: boolean;
+        patchSummary: string;
+        updatedWeeks: CareerRoadmap['weeks'];
+      };
+
+      // Server-side safeguard: preserve completed tasks & mini-projects from incoming roadmap
+      const safeUpdatedWeeks =
+        parsed.hasPatch && Array.isArray(parsed.updatedWeeks) && parsed.updatedWeeks.length > 0
+          ? parsed.updatedWeeks.map((incoming) => {
+              const existing = roadmap?.weeks.find(
+                (w) => w.weekNumber === incoming.weekNumber
+              );
+              if (!existing) return incoming;
+
+              const completedTasks = existing.tasks.filter((t) => t.completed);
+              const completedIds = new Set(completedTasks.map((t) => t.id));
+              const incomingTasks = (incoming.tasks ?? []).map((t, idx) => ({
+                ...t,
+                id: t.id || `w${incoming.weekNumber}-t${idx + 1}`,
+                completed: completedIds.has(t.id) ? true : Boolean(t.completed),
+              }));
+              const incomingIds = new Set(incomingTasks.map((t) => t.id));
+              const missingCompleted = completedTasks.filter(
+                (t) => !incomingIds.has(t.id)
+              );
+
+              return {
+                ...incoming,
+                focusTheme: incoming.focusTheme || existing.focusTheme,
+                tasks: [...missingCompleted, ...incomingTasks],
+                miniProject: {
+                  title: incoming.miniProject?.title || existing.miniProject.title,
+                  summary: incoming.miniProject?.summary || existing.miniProject.summary,
+                  deliverable: incoming.miniProject?.deliverable || existing.miniProject.deliverable,
+                  tools: Array.isArray(incoming.miniProject?.tools)
+                    ? incoming.miniProject.tools
+                    : existing.miniProject.tools ?? [],
+                  completed:
+                    existing.miniProject.completed ||
+                    Boolean(incoming.miniProject?.completed),
+                },
+              };
+            })
+          : [];
+
+      res.json({
+        reply: parsed.reply,
+        proposedPatch:
+          safeUpdatedWeeks.length > 0
+            ? {
+                summaryNote: parsed.patchSummary || 'Roadmap adapted to your current pace',
+                updatedWeeks: safeUpdatedWeeks,
+              }
+            : null,
+      });
+    } catch (err: unknown) {
+      const message = formatGeminiError(err);
+      console.error('Error in /api/agent/chat:', err);
+      res.status(500).json({ error: message });
+    }
+  });
+
+  if (process.env.NODE_ENV === 'production') {
+    const distPath = path.resolve(__dirname, 'dist');
+    app.use(express.static(distPath));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distPath, 'index.html'));
+    });
+  } else {
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`CareerOS server listening on http://0.0.0.0:${PORT}`);
+  });
+}
+
+startServer();
