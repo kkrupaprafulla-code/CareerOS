@@ -5,6 +5,7 @@ import {
   ChevronRight,
   FolderGit2,
   MessageSquare,
+  SlidersHorizontal,
 } from 'lucide-react';
 import type {
   CareerRoadmap,
@@ -149,6 +150,25 @@ export function RoadmapView({
                 <span className="font-semibold text-blue-700 dark:text-blue-300">
                   {roadmap.recommendedStream}
                 </span>
+              </div>
+            )}
+
+            {roadmap.rebalancedForExams && (
+              <div
+                data-testid="rebalanced-exams-banner"
+                role="status"
+                className="mt-3 rounded-lg border border-amber-300 dark:border-amber-800/80 bg-amber-50/80 dark:bg-amber-950/40 px-3.5 py-2.5 flex items-start gap-2.5 text-xs"
+              >
+                <SlidersHorizontal className="w-4 h-4 text-amber-700 dark:text-amber-400 shrink-0 mt-0.5" />
+                <div>
+                  <span className="font-semibold text-amber-900 dark:text-amber-200">
+                    Rebalanced for Exams
+                  </span>
+                  <p className="mt-0.5 text-amber-800/90 dark:text-amber-300/90">
+                    {roadmap.rebalancedNote ||
+                      'Pending tasks across Weeks 2–4 reduced by 50% while preserving all completed tasks.'}
+                  </p>
+                </div>
               </div>
             )}
 

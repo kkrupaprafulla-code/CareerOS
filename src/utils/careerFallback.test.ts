@@ -75,7 +75,12 @@ test('buildFallbackAgentResponse cuts exam workload by ~50% while preserving com
   });
 
   assert.ok(examResp.proposedPatch);
+  assert.equal(examResp.proposedPatch.isExamRebalance, true);
+  assert.equal(examResp.proposedPatch.updatedWeeks.length, 4);
   assert.equal(examResp.proposedPatch.updatedWeeks[0].tasks[0].completed, true);
+  assert.equal(examResp.proposedPatch.updatedWeeks[1].tasks.filter((t) => !t.completed).length, 1);
+  assert.equal(examResp.proposedPatch.updatedWeeks[2].tasks.filter((t) => !t.completed).length, 1);
+  assert.equal(examResp.proposedPatch.updatedWeeks[3].tasks.filter((t) => !t.completed).length, 1);
   assert.ok(examResp.proposedPatch.updatedWeeks[0].estimatedHours <= 3);
 
   const parentResp = buildFallbackAgentResponse({

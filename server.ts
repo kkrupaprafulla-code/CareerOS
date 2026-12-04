@@ -8,6 +8,7 @@ import type {
   CareerRoadmap,
   DiagnosticProfile,
   DiscoveredTrack,
+  RoadmapPatch,
   StudentStage,
   WorkStyle,
 } from './src/types/career';
@@ -16,6 +17,11 @@ import {
   buildFallbackRoadmap,
   buildFallbackTracks,
 } from './src/utils/careerFallback';
+import {
+  applyRoadmapPatch,
+  isRebalanceMessage,
+  rebalanceRoadmapForExams,
+} from './src/utils/careerLogic';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -607,7 +613,8 @@ Instructions:
       };
 
       // Server-side safeguard: preserve completed tasks & mini-projects from incoming roadmap
-      const safeUpdatedWeeks =
+      const rebalanceRequested = isRebalanceMessage(message);
+      let safeUpdatedWeeks =
         parsed.hasPatch && Array.isArray(parsed.updatedWeeks) && parsed.updatedWeeks.length > 0
           ? parsed.updatedWeeks.map((incoming) => {
               const existing = roadmap?.weeks.find(
@@ -646,15 +653,38 @@ Instructions:
             })
           : [];
 
+      let proposedPatch: RoadmapPatch | null =
+        safeUpdatedWeeks.length > 0
+          ? {
+              summaryNote: parsed.patchSummary || 'Roadmap adapted to your current pace',
+              updatedWeeks: safeUpdatedWeeks,
+              isExamRebalance: rebalanceRequested,
+            }
+          : null;
+
+      if (rebalanceRequested && roadmap) {
+        if (!proposedPatch) {
+          proposedPatch = rebalanceRoadmapForExams(roadmap, currentWeek ?? 1).patch;
+        } else {
+          const normalizedRoadmap = applyRoadmapPatch(roadmap, proposedPatch, {
+            isRebalance: true,
+          });
+          safeUpdatedWeeks = normalizedRoadmap.weeks.filter(
+            (w) => w.weekNumber >= 2 || w.weekNumber === (currentWeek ?? 1)
+          );
+          proposedPatch = {
+            summaryNote:
+              parsed.patchSummary ||
+              'Rebalanced for Exams: reduced pending tasks across Weeks 2–4 by 50% while preserving completed tasks',
+            updatedWeeks: safeUpdatedWeeks,
+            isExamRebalance: true,
+          };
+        }
+      }
+
       res.json({
         reply: parsed.reply,
-        proposedPatch:
-          safeUpdatedWeeks.length > 0
-            ? {
-                summaryNote: parsed.patchSummary || 'Roadmap adapted to your current pace',
-                updatedWeeks: safeUpdatedWeeks,
-              }
-            : null,
+        proposedPatch,
       });
     } catch (err: unknown) {
       console.warn(

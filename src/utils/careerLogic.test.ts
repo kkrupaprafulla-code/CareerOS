@@ -12,7 +12,9 @@ import {
   getAgentQuickActions,
   getCurrentActiveWeek,
   getMilestoneBadges,
+  isRebalanceMessage,
   normalizeDiscoveredTracks,
+  rebalanceRoadmapForExams,
   toggleMiniProjectInRoadmap,
   toggleTaskInRoadmap,
   validateDiagnosticProfile,
@@ -198,4 +200,71 @@ test('calculateCareerClarityXp and getMilestoneBadges derive XP and milestones d
     badges.every((b) => b.unlocked),
     true
   );
+});
+
+test('rebalanceRoadmapForExams cuts pending tasks in Weeks 2-4 by 50%, preserves checked tasks, and unlocks Adaptable', () => {
+  const c10 = buildClass10DemoBundle();
+  // Check off one task in Week 2 as well to verify preservation across Weeks 1-4
+  let roadmap = toggleTaskInRoadmap(c10.roadmap, 2, 'c10-w2-t1');
+  // Add an extra pending task to Week 2 so Week 2 has 1 completed + 2 pending
+  roadmap = {
+    ...roadmap,
+    weeks: roadmap.weeks.map((w) =>
+      w.weekNumber === 2
+        ? {
+            ...w,
+            tasks: [
+              ...w.tasks,
+              {
+                id: 'c10-w2-t3',
+                title: 'Extra simulation polish',
+                description: 'Extra polish step.',
+                estimatedHours: 2,
+                completed: false,
+              },
+            ],
+          }
+        : w
+    ),
+  };
+
+  assert.equal(isRebalanceMessage('Board/School exams next week — cut my tasks by 50%'), true);
+  assert.equal(isRebalanceMessage('Summarize this path for my parents'), false);
+
+  const { updatedRoadmap, patch } = rebalanceRoadmapForExams(roadmap, 1);
+  assert.equal(updatedRoadmap.rebalancedForExams, true);
+  assert.equal(patch.isExamRebalance, true);
+
+  // Week 1 checked task preserved and pending tasks halved (2 -> 1)
+  assert.equal(updatedRoadmap.weeks[0].tasks.filter((t) => t.completed).length, 1);
+  assert.equal(updatedRoadmap.weeks[0].tasks.filter((t) => !t.completed).length, 1);
+
+  // Week 2 checked task preserved and pending tasks halved (2 -> 1)
+  assert.equal(updatedRoadmap.weeks[1].tasks.filter((t) => t.completed).length, 1);
+  assert.equal(updatedRoadmap.weeks[1].tasks.filter((t) => !t.completed).length, 1);
+
+  // Weeks 3 and 4 pending tasks halved (2 -> 1 each)
+  assert.equal(updatedRoadmap.weeks[2].tasks.filter((t) => !t.completed).length, 1);
+  assert.equal(updatedRoadmap.weeks[3].tasks.filter((t) => !t.completed).length, 1);
+
+  // Applying a partial AI patch with isExamRebalance still guarantees Weeks 2-4 are halved
+  const partialPatchApplied = applyRoadmapPatch(
+    roadmap,
+    {
+      summaryNote: 'Reduced workload for exams',
+      updatedWeeks: [roadmap.weeks[0]],
+      isExamRebalance: true,
+    },
+    { isRebalance: true }
+  );
+  assert.equal(partialPatchApplied.rebalancedForExams, true);
+  assert.equal(partialPatchApplied.weeks[2].tasks.filter((t) => !t.completed).length, 1);
+  assert.equal(partialPatchApplied.weeks[3].tasks.filter((t) => !t.completed).length, 1);
+
+  const badges = getMilestoneBadges({
+    selectedTrack: c10.selectedTrack,
+    roadmap: updatedRoadmap,
+    messages: [],
+  });
+  assert.equal(badges.find((b) => b.id === 'adaptable')?.unlocked, true);
 });

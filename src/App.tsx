@@ -25,11 +25,14 @@ import {
   createInitialState,
   getCurrentActiveWeek,
   getMilestoneBadges,
+  isRebalanceMessage,
   loadAppState,
+  rebalanceRoadmapForExams,
   saveAppState,
   toggleMiniProjectInRoadmap,
   toggleTaskInRoadmap,
 } from './utils/careerLogic';
+import { buildFallbackAgentResponse } from './utils/careerFallback';
 
 function resolveInitialState(): AppState {
   if (typeof window !== 'undefined') {
@@ -362,13 +365,29 @@ export default function App() {
       content: text,
       createdAt: new Date().toISOString(),
     };
+    const rebalanceRequested = isRebalanceMessage(text);
+    const roadmapSnapshot = state.roadmap;
+    const optimisticPatch =
+      rebalanceRequested && roadmapSnapshot
+        ? rebalanceRoadmapForExams(roadmapSnapshot, state.currentWeek).patch
+        : null;
 
     setAgentError(null);
     setIsSendingAgent(true);
-    setState((prev) => ({
-      ...prev,
-      messages: [...prev.messages, userMessage],
-    }));
+    setState((prev) => {
+      const nextRoadmap =
+        rebalanceRequested && prev.roadmap
+          ? rebalanceRoadmapForExams(prev.roadmap, prev.currentWeek).updatedRoadmap
+          : prev.roadmap;
+      const nextState: AppState = {
+        ...prev,
+        roadmap: nextRoadmap,
+        currentWeek: nextRoadmap ? getCurrentActiveWeek(nextRoadmap) : prev.currentWeek,
+        messages: [...prev.messages, userMessage],
+      };
+      saveAppState(nextState);
+      return nextState;
+    });
 
     try {
       const { ok, data } = await postJsonWithTimeout<{
@@ -376,9 +395,9 @@ export default function App() {
         proposedPatch?: RoadmapPatch | null;
       }>('/api/agent/chat', {
         message: text,
-        stage: state.roadmap?.stage ?? state.stage,
+        stage: roadmapSnapshot?.stage ?? state.stage,
         profile: state.profile,
-        roadmap: state.roadmap,
+        roadmap: roadmapSnapshot,
         currentWeek: state.currentWeek,
         completionPercentage: stats.percentage,
         history: state.messages.slice(-6).map((m) => ({
@@ -391,16 +410,29 @@ export default function App() {
         throw new Error(data.error || 'Career Agent could not respond right now.');
       }
 
-      const hasPatch = Boolean(
+      const incomingPatch =
         data.proposedPatch &&
-          Array.isArray(data.proposedPatch.updatedWeeks) &&
-          data.proposedPatch.updatedWeeks.length > 0
+        Array.isArray(data.proposedPatch.updatedWeeks) &&
+        data.proposedPatch.updatedWeeks.length > 0
+          ? {
+              ...data.proposedPatch,
+              isExamRebalance:
+                Boolean(data.proposedPatch.isExamRebalance) || rebalanceRequested,
+            }
+          : optimisticPatch;
+
+      const hasPatch = Boolean(
+        incomingPatch && incomingPatch.updatedWeeks.length > 0
       );
 
       setState((prev) => {
         const nextRoadmap =
-          hasPatch && prev.roadmap && data.proposedPatch
-            ? applyRoadmapPatch(prev.roadmap, data.proposedPatch)
+          hasPatch && prev.roadmap && incomingPatch
+            ? prev.roadmap.rebalancedForExams && rebalanceRequested
+              ? prev.roadmap
+              : applyRoadmapPatch(prev.roadmap, incomingPatch, {
+                  isRebalance: rebalanceRequested,
+                })
             : prev.roadmap;
 
         const assistantMessage: AgentMessage = {
@@ -408,21 +440,64 @@ export default function App() {
           role: 'assistant',
           content: data.reply!,
           createdAt: new Date().toISOString(),
-          proposedPatch: data.proposedPatch ?? null,
-          patchApplied: Boolean(hasPatch && prev.roadmap),
+          proposedPatch: incomingPatch ?? null,
+          patchApplied: Boolean(
+            (hasPatch || (rebalanceRequested && prev.roadmap?.rebalancedForExams)) &&
+              prev.roadmap
+          ),
         };
 
-        return {
+        const nextState: AppState = {
           ...prev,
           roadmap: nextRoadmap,
           currentWeek: nextRoadmap ? getCurrentActiveWeek(nextRoadmap) : prev.currentWeek,
           messages: [...prev.messages, assistantMessage],
         };
+        saveAppState(nextState);
+        return nextState;
       });
-    } catch (err: unknown) {
-      setAgentError(
-        err instanceof Error ? err.message : 'Failed to reach Career Agent.'
-      );
+    } catch {
+      const fallback = buildFallbackAgentResponse({
+        message: text,
+        stage: roadmapSnapshot?.stage ?? state.stage,
+        profile: state.profile,
+        roadmap: roadmapSnapshot,
+        currentWeek: state.currentWeek,
+        completionPercentage: stats.percentage,
+      });
+
+      setState((prev) => {
+        const fallbackPatch = fallback.proposedPatch ?? optimisticPatch;
+        const hasPatch = Boolean(
+          fallbackPatch && fallbackPatch.updatedWeeks.length > 0
+        );
+        const nextRoadmap =
+          hasPatch && prev.roadmap && fallbackPatch
+            ? prev.roadmap.rebalancedForExams && rebalanceRequested
+              ? prev.roadmap
+              : applyRoadmapPatch(prev.roadmap, fallbackPatch, {
+                  isRebalance: rebalanceRequested,
+                })
+            : prev.roadmap;
+
+        const assistantMessage: AgentMessage = {
+          id: `assistant-${Date.now()}`,
+          role: 'assistant',
+          content: fallback.reply,
+          createdAt: new Date().toISOString(),
+          proposedPatch: fallbackPatch ?? null,
+          patchApplied: Boolean(hasPatch && prev.roadmap),
+        };
+
+        const nextState: AppState = {
+          ...prev,
+          roadmap: nextRoadmap,
+          currentWeek: nextRoadmap ? getCurrentActiveWeek(nextRoadmap) : prev.currentWeek,
+          messages: [...prev.messages, assistantMessage],
+        };
+        saveAppState(nextState);
+        return nextState;
+      });
     } finally {
       setIsSendingAgent(false);
     }

@@ -8,6 +8,7 @@ import type {
   StudentStage,
   WorkStyle,
 } from '../types/career';
+import { isRebalanceMessage, rebalanceRoadmapForExams } from './careerLogic';
 
 function inferSchoolStream(
   profile: DiagnosticProfile,
@@ -527,40 +528,15 @@ export function buildFallbackAgentResponse(params: {
   }
 
   // 3. Exam task-reduction / falling behind / rebalance
-  if (
-    roadmap &&
-    /exam|mid-sem|cut my tasks|50%|behind|rebalance|slow|busy|overload/.test(lower)
-  ) {
-    const updatedWeeks = roadmap.weeks
-      .filter((w) => w.weekNumber >= currentWeek)
-      .map((week) => {
-        const completedTasks = week.tasks.filter((t) => t.completed);
-        const uncompletedTasks = week.tasks.filter((t) => !t.completed);
-        const keepCount =
-          uncompletedTasks.length <= 1
-            ? uncompletedTasks.length
-            : Math.max(1, Math.ceil(uncompletedTasks.length / 2));
-
-        const keptUncompleted = uncompletedTasks.slice(0, keepCount).map((t) => ({
-          ...t,
-          estimatedHours: Math.max(1, Math.round(t.estimatedHours * 0.7)),
-        }));
-
-        const targetHours = Math.max(2, Math.round(week.estimatedHours * 0.5));
-        return {
-          ...week,
-          estimatedHours: targetHours,
-          focusOutcome: `Exam-adjusted focus (~${targetHours} hrs): keep momentum without impacting school/college exam prep.`,
-          tasks: [...completedTasks, ...keptUncompleted],
-        };
-      });
+  if (roadmap && isRebalanceMessage(lower)) {
+    const { updatedRoadmap, patch } = rebalanceRoadmapForExams(roadmap, currentWeek);
+    const updatedHours =
+      updatedRoadmap.weeks.find((w) => w.weekNumber >= 2)?.estimatedHours ??
+      Math.max(2, Math.round(hours * 0.5));
 
     return {
-      reply: `I cut upcoming tasks from Week ${currentWeek} onward by ~50% (down to ~${Math.max(2, Math.round(hours * 0.5))} hrs/week) so your ${isSchool ? 'board/school exams' : 'mid-sem exams'} come first.\n\nEvery task you already completed stays checked off, and each upcoming week keeps only the single highest-value step so you keep momentum stress-free.`,
-      proposedPatch: {
-        summaryNote: `Reduced Week ${currentWeek}–4 workload by ~50% around exams while preserving completed tasks`,
-        updatedWeeks,
-      },
+      reply: `I cut pending tasks across Weeks 2–4 by 50% (down to ~${updatedHours} hrs/week) so your ${isSchool ? 'board/school exams' : 'mid-sem exams'} come first.\n\nEvery task you already checked off stays preserved, and each upcoming week keeps only the highest-leverage task so you maintain momentum stress-free.`,
+      proposedPatch: patch,
     };
   }
 

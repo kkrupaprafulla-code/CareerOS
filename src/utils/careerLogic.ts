@@ -267,6 +267,12 @@ export function isSchoolStage(stage: StudentStage): boolean {
   return stage === 'class_10' || stage === 'class_11_12';
 }
 
+export function isRebalanceMessage(text: string): boolean {
+  return /exam|mid-sem|cut\s*(my\s*)?tasks|50%|behind|rebalance|workload|lighter|slow\s*down|busy|overload/i.test(
+    text
+  );
+}
+
 export function validateDiagnosticProfile(profile: Partial<DiagnosticProfile>): {
   valid: boolean;
   errors: Record<string, string>;
@@ -382,14 +388,14 @@ export function getMilestoneBadges(
   const hasFirstTask = completedTasks >= 1;
 
   const hasExamTrigger = state.messages.some(
-    (m) =>
-      m.role === 'user' &&
-      /exam|mid-sem|cut my tasks|rebalance/i.test(m.content)
+    (m) => m.role === 'user' && isRebalanceMessage(m.content)
   );
   const hasAppliedPatch = state.messages.some(
     (m) => m.role === 'assistant' && Boolean(m.patchApplied)
   );
-  const hasAdaptable = hasExamTrigger && hasAppliedPatch;
+  const hasAdaptable =
+    Boolean(state.roadmap?.rebalancedForExams) ||
+    (hasExamTrigger && hasAppliedPatch);
 
   const hasCompletedWeek = Boolean(
     state.roadmap?.weeks.some(
@@ -517,73 +523,186 @@ export function normalizeDiscoveredTracks(
   });
 }
 
+function trimWeekPendingTasksByHalf(
+  week: RoadmapWeek,
+  alreadyRebalanced: boolean
+): RoadmapWeek {
+  const completedTasks = week.tasks.filter((t) => t.completed);
+  const pendingTasks = week.tasks.filter((t) => !t.completed);
+
+  let keepPendingCount = pendingTasks.length;
+  if (pendingTasks.length >= 2) {
+    keepPendingCount = Math.max(1, Math.floor(pendingTasks.length / 2));
+  } else if (pendingTasks.length === 1 && completedTasks.length > 0 && week.weekNumber >= 2) {
+    keepPendingCount = 0;
+  }
+
+  const keptPending = pendingTasks.slice(0, keepPendingCount).map((t) => ({
+    ...t,
+    estimatedHours: alreadyRebalanced
+      ? t.estimatedHours
+      : Math.max(1, Math.round(t.estimatedHours * 0.7)),
+  }));
+
+  const targetHours = alreadyRebalanced
+    ? week.estimatedHours
+    : Math.max(2, Math.round(week.estimatedHours * 0.5));
+
+  return {
+    ...week,
+    estimatedHours: targetHours,
+    focusOutcome: `Exam-adjusted focus (~${targetHours} hrs): keep momentum without impacting exam prep.`,
+    tasks: [...completedTasks, ...keptPending],
+  };
+}
+
+export function rebalanceRoadmapForExams(
+  roadmap: CareerRoadmap,
+  currentWeek: number = 1
+): { updatedRoadmap: CareerRoadmap; patch: RoadmapPatch } {
+  const alreadyRebalanced = Boolean(roadmap.rebalancedForExams);
+  const summaryNote =
+    'Rebalanced for Exams: reduced pending tasks across Weeks 2–4 by 50% while preserving completed tasks';
+
+  const updatedWeeks = roadmap.weeks
+    .filter((w) => w.weekNumber >= 2 || w.weekNumber === currentWeek)
+    .map((week) => trimWeekPendingTasksByHalf(week, alreadyRebalanced));
+
+  const patch: RoadmapPatch = {
+    summaryNote,
+    updatedWeeks,
+    isExamRebalance: true,
+  };
+
+  const updatedRoadmap: CareerRoadmap = {
+    ...roadmap,
+    rebalancedForExams: true,
+    rebalancedNote: summaryNote,
+    rebalancedAt: new Date().toISOString(),
+    weeks: roadmap.weeks.map((existing) => {
+      const updated = updatedWeeks.find((u) => u.weekNumber === existing.weekNumber);
+      return updated ?? existing;
+    }),
+  };
+
+  return { updatedRoadmap, patch };
+}
+
 export function applyRoadmapPatch(
   roadmap: CareerRoadmap,
-  patch: RoadmapPatch
+  patch: RoadmapPatch,
+  options?: { isRebalance?: boolean }
 ): CareerRoadmap {
+  const isRebalance = Boolean(
+    options?.isRebalance ||
+      patch.isExamRebalance ||
+      isRebalanceMessage(patch.summaryNote || '')
+  );
+
   const byWeek = new Map<number, RoadmapWeek>();
-  for (const w of patch.updatedWeeks) {
+  for (const w of patch.updatedWeeks ?? []) {
     byWeek.set(w.weekNumber, w);
   }
 
+  const mergedWeeks = roadmap.weeks.map((existing) => {
+    const incoming = byWeek.get(existing.weekNumber);
+    if (!incoming) {
+      // For exam rebalance requests, ensure Weeks 2-4 still get 50% pending reduction even if omitted
+      if (isRebalance && existing.weekNumber >= 2 && !roadmap.rebalancedForExams) {
+        return trimWeekPendingTasksByHalf(existing, false);
+      }
+      return existing;
+    }
+
+    // Strictly preserve all already-completed tasks even if omitted or unchecked in incoming patch
+    const existingCompletedTasks = existing.tasks.filter((t) => t.completed);
+    const existingCompletedIds = new Set(existingCompletedTasks.map((t) => t.id));
+    const existingCompletedTitles = new Set(
+      existingCompletedTasks.map((t) => t.title.trim().toLowerCase())
+    );
+
+    const incomingTasks = (incoming.tasks ?? []).map((task, idx) => {
+      const wasDone =
+        existingCompletedIds.has(task.id) ||
+        existingCompletedTitles.has(task.title.trim().toLowerCase());
+      return {
+        ...task,
+        id: task.id || `w${existing.weekNumber}-t${idx + 1}`,
+        completed: wasDone ? true : Boolean(task.completed),
+      };
+    });
+
+    const incomingIds = new Set(incomingTasks.map((t) => t.id));
+    const incomingTitles = new Set(
+      incomingTasks.map((t) => t.title.trim().toLowerCase())
+    );
+
+    const missingCompletedTasks = existingCompletedTasks.filter(
+      (t) =>
+        !incomingIds.has(t.id) &&
+        !incomingTitles.has(t.title.trim().toLowerCase())
+    );
+
+    const preservedProjectDone =
+      existing.miniProject.completed || Boolean(incoming.miniProject?.completed);
+
+    let mergedWeek: RoadmapWeek = {
+      ...existing,
+      ...incoming,
+      weekNumber: existing.weekNumber,
+      focusTheme:
+        incoming.focusTheme ||
+        (incoming as unknown as { theme?: string }).theme ||
+        existing.focusTheme,
+      tasks: [...missingCompletedTasks, ...incomingTasks],
+      miniProject: {
+        title: incoming.miniProject?.title || existing.miniProject.title,
+        summary: incoming.miniProject?.summary || existing.miniProject.summary,
+        deliverable: incoming.miniProject?.deliverable || existing.miniProject.deliverable,
+        tools: Array.isArray(incoming.miniProject?.tools)
+          ? incoming.miniProject.tools
+          : existing.miniProject.tools ?? [],
+        completed: preservedProjectDone,
+      },
+    };
+
+    // Safeguard: if this is a rebalance patch and Weeks 2-4 pending tasks were not yet halved, enforce 50% cap
+    if (isRebalance && existing.weekNumber >= 2) {
+      const originalPendingCount = existing.tasks.filter((t) => !t.completed).length;
+      const mergedPendingCount = mergedWeek.tasks.filter((t) => !t.completed).length;
+      const maxAllowedPending =
+        originalPendingCount >= 2
+          ? Math.max(1, Math.floor(originalPendingCount / 2))
+          : originalPendingCount;
+
+      if (mergedPendingCount > maxAllowedPending) {
+        const done = mergedWeek.tasks.filter((t) => t.completed);
+        const pending = mergedWeek.tasks
+          .filter((t) => !t.completed)
+          .slice(0, maxAllowedPending);
+        mergedWeek = {
+          ...mergedWeek,
+          estimatedHours: Math.min(
+            mergedWeek.estimatedHours,
+            Math.max(2, Math.round(existing.estimatedHours * 0.5))
+          ),
+          tasks: [...done, ...pending],
+        };
+      }
+    }
+
+    return mergedWeek;
+  });
+
   return {
     ...roadmap,
-    weeks: roadmap.weeks.map((existing) => {
-      const incoming = byWeek.get(existing.weekNumber);
-      if (!incoming) return existing;
-
-      // Strictly preserve all already-completed tasks even if omitted or unchecked in incoming patch
-      const existingCompletedTasks = existing.tasks.filter((t) => t.completed);
-      const existingCompletedIds = new Set(existingCompletedTasks.map((t) => t.id));
-      const existingCompletedTitles = new Set(
-        existingCompletedTasks.map((t) => t.title.trim().toLowerCase())
-      );
-
-      const incomingTasks = (incoming.tasks ?? []).map((task, idx) => {
-        const wasDone =
-          existingCompletedIds.has(task.id) ||
-          existingCompletedTitles.has(task.title.trim().toLowerCase());
-        return {
-          ...task,
-          id: task.id || `w${existing.weekNumber}-t${idx + 1}`,
-          completed: wasDone ? true : Boolean(task.completed),
-        };
-      });
-
-      const incomingIds = new Set(incomingTasks.map((t) => t.id));
-      const incomingTitles = new Set(
-        incomingTasks.map((t) => t.title.trim().toLowerCase())
-      );
-
-      const missingCompletedTasks = existingCompletedTasks.filter(
-        (t) =>
-          !incomingIds.has(t.id) &&
-          !incomingTitles.has(t.title.trim().toLowerCase())
-      );
-
-      const preservedProjectDone =
-        existing.miniProject.completed || Boolean(incoming.miniProject?.completed);
-
-      return {
-        ...existing,
-        ...incoming,
-        weekNumber: existing.weekNumber,
-        focusTheme:
-          incoming.focusTheme ||
-          (incoming as unknown as { theme?: string }).theme ||
-          existing.focusTheme,
-        tasks: [...missingCompletedTasks, ...incomingTasks],
-        miniProject: {
-          title: incoming.miniProject?.title || existing.miniProject.title,
-          summary: incoming.miniProject?.summary || existing.miniProject.summary,
-          deliverable: incoming.miniProject?.deliverable || existing.miniProject.deliverable,
-          tools: Array.isArray(incoming.miniProject?.tools)
-            ? incoming.miniProject.tools
-            : existing.miniProject.tools ?? [],
-          completed: preservedProjectDone,
-        },
-      };
-    }),
+    rebalancedForExams: roadmap.rebalancedForExams || isRebalance,
+    rebalancedNote: isRebalance
+      ? patch.summaryNote ||
+        'Rebalanced for Exams: pending tasks across Weeks 2–4 reduced by 50%.'
+      : roadmap.rebalancedNote,
+    rebalancedAt: isRebalance ? new Date().toISOString() : roadmap.rebalancedAt,
+    weeks: mergedWeeks,
   };
 }
 

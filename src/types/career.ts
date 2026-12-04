@@ -70,11 +70,15 @@ export interface CareerRoadmap {
   skillGaps: SkillGapItem[];
   weeks: RoadmapWeek[];
   generatedAt: string;
+  rebalancedForExams?: boolean;
+  rebalancedNote?: string;
+  rebalancedAt?: string;
 }
 
 export interface RoadmapPatch {
   summaryNote: string;
   updatedWeeks: RoadmapWeek[];
+  isExamRebalance?: boolean;
 }
 
 export interface AgentMessage {
